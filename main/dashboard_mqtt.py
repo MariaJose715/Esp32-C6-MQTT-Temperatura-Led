@@ -1,35 +1,26 @@
-"""
-IoT Systems Design - Lab Dashboard (MQTT Version)
-Application and Service Domain (ASD) Server
-Subscribes to ESP32 telemetry via MQTT, publishes control commands.
-"""
-
 from flask import Flask, render_template_string, request, jsonify
 import paho.mqtt.client as mqtt
 import json
 import threading
 import logging
+import time
 
 app = Flask(__name__)
 log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)
 
-# --- MQTT Configuration ---
-MQTT_BROKER = "10.48.40.123"
+# --- Configuración MQTT ---
+MQTT_BROKER = "192.168.10.17"
 MQTT_PORT = 1883
 TOPIC_SENSOR = "iot/sensor"
 TOPIC_CONTROL = "iot/control"
 
-# Shared state: latest sensor reading (protected by lock)
-latest_sensor_data = {"error": "Waiting for first message..."}
+latest_sensor_data = {"temperature": 0}
 sensor_lock = threading.Lock()
 
-# --- MQTT Client Setup ---
-
-def on_connect(client, userdata, flags, reason_code, properties):
-    print(f"[MQTT] Connected to broker (rc={reason_code})")
+def on_connect(client, userdata, flags, reason_code, properties=None):
+    app.logger.info('MQTT conectado, reason_code=%s', reason_code)
     client.subscribe(TOPIC_SENSOR, qos=0)
-    print(f"[MQTT] Subscribed to: {TOPIC_SENSOR}")
 
 def on_message(client, userdata, msg):
     global latest_sensor_data
@@ -37,150 +28,218 @@ def on_message(client, userdata, msg):
         data = json.loads(msg.payload.decode())
         with sensor_lock:
             latest_sensor_data = data
-    except json.JSONDecodeError:
-        with sensor_lock:
-            latest_sensor_data = {"raw": msg.payload.decode()}
+    except Exception as ex:
+        app.logger.warning('MQTT on_message parse failed: %s', ex)
 
 mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 mqtt_client.on_connect = on_connect
 mqtt_client.on_message = on_message
 
-# --- Frontend User Domain (UD) ---
+# --- Frontend Refinado ---
 HTML_TEMPLATE = '''
 <!DOCTYPE html>
-<html lang="en">
+<html lang="es">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>IoT Lab: MQTT Dashboard</title>
+    <title>IoT Engineering Dashboard</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@jaames/iro@5"></script>
     <style>
-        body { font-family: system-ui, sans-serif; background-color: #f4f4f9; padding: 2rem; max-width: 800px; margin: 0 auto; color: #333; }
-        .card { background: white; padding: 1.5rem; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); margin-bottom: 1.5rem; }
-        .btn-group { display: flex; gap: 1rem; margin-top: 1rem; }
-        .btn { flex: 1; padding: 1rem; font-size: 1rem; border: none; border-radius: 4px; cursor: pointer; color: white; font-weight: bold; }
-        .btn-on { background-color: #28a745; }
-        .btn-off { background-color: #dc3545; }
-        .status { font-family: monospace; font-size: 0.9rem; color: #666; }
-        .badge { background: #e9ecef; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.85rem; font-family: monospace; }
-        .proto-note { background: #fff3cd; padding: 0.75rem 1rem; border-radius: 4px; font-size: 0.85rem; border-left: 4px solid #ffc107; margin-bottom: 1.5rem; }
+        :root {
+            --bg: #0d1117; --card: #161b22; --text: #c9d1d9;
+            --accent: #58a6ff; --border: #30363d;
+        }
+        body { 
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: var(--bg); color: var(--text); margin: 0; padding: 20px;
+            display: flex; justify-content: center;
+        }
+        .container { max-width: 1100px; width: 100%; }
+        
+        /* Layout: Gráfica grande (2fr) y Control pequeño (1fr) */
+        .dashboard-grid { display: grid; grid-template-columns: 2fr 320px; gap: 20px; }
+        
+        .card { 
+            background: var(--card); border: 1px solid var(--border);
+            border-radius: 10px; padding: 18px; display: flex; flex-direction: column;
+        }
+        
+        h3 { margin: 0 0 15px 0; font-size: 0.85rem; text-transform: uppercase; color: var(--accent); letter-spacing: 1px; }
+
+        /* Monitor de Temperatura */
+        .temp-monitor { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
+        .temp-badge { 
+            background: #000; color: #39ff14; font-family: 'Courier New', monospace;
+            padding: 8px 15px; border-radius: 1px; border: 1px solid #333; font-size: 1.0rem; font-weight: bold;
+        }
+
+        /* Botones bajo la gráfica */
+        .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 15px; }
+        .btn { padding: 10px; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; color: white; transition: 0.2s; }
+        .btn-on { background: #238636; }
+        .btn-off { background: #da3633; }
+        .btn:hover { opacity: 0.8; }
+
+        /* Panel LED compacto */
+        .led-panel { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+        #picker { margin: 5px 0; }
+        .preview { 
+            width: 100%; height: 35px; border-radius: 4px; border: 1px solid var(--border);
+            display: flex; align-items: center; justify-content: center; font-size: 0.8rem; font-weight: bold;
+        }
+        .slider-box { width: 100%; font-size: 0.8rem; }
+        input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
     </style>
 </head>
 <body>
-    <h2>IoT Systems Design Lab: MQTT Implementation</h2>
-    <p class="status">Broker: <span class="badge">{{ broker }}:{{ port }}</span> (MQTT/TCP)</p>
+    <div class="container">
+        <div class="dashboard-grid">
+            
+            <div class="card">
+                <div class="temp-monitor">
+                    <h3>Sensing Capability (MQTT SUB:iot/sensor)</h3>
+                </div>
+                <div class="temp-badge"><span id="temp-val">--.-</span>°C</div>
+                <div style="flex-grow: 1;">
+                    <canvas id="tempChart"></canvas>
+                </div>
+                <h4>Actuating Capability (MQTT PUB:iot/sensor)</h4>
+                <div class="btn-row">
+                    <button class="btn btn-on" onclick="action(1)">POWER ON</button>
+                    <button class="btn btn-off" onclick="action(0)">POWER OFF</button>
+                </div>
+            </div>
 
-    <div class="proto-note">
-        <strong>Protocol:</strong> Unlike the HTTP dashboard, this page does not poll the ESP32 directly.
-        Data arrives via MQTT broker &mdash; the ESP32 <em>pushes</em> readings to <code>{{ topic_sensor }}</code>,
-        and this dashboard subscribes to that topic.
-    </div>
+            <div class="card">
+                <h3>CONTROL LED</h3>
+                <div class="led-panel">
+                    <div id="picker"></div>
+                        <label>COLOR</label>
+                    <div class="preview" id="preview">#FFFFFF</div>
+                    
+                    <div class="slider-box">
+                        <label>Intensity: <span id="b-num">255</span></label>
+                        <input type="range" id="bright" min="0" max="255" value="255" oninput="updateUI()" onchange="send()">
+                    </div>
+                    <p style="font-size: 0.7rem; opacity: 0.5; margin: 0;">PWM Resolution: 8-bit</p>
+                </div>
+            </div>
 
-    <div class="card">
-        <h3>Sensing Capability (MQTT SUB: {{ topic_sensor }})</h3>
-        <canvas id="telemetryChart" height="100"></canvas>
-        <p class="status" id="conn-status">Waiting for data from broker...</p>
-    </div>
-
-    <div class="card">
-        <h3>Actuating Capability (MQTT PUB: {{ topic_control }})</h3>
-        <div class="btn-group">
-            <button class="btn btn-on" onclick="controlLight(1)">Turn ON</button>
-            <button class="btn btn-off" onclick="controlLight(0)">Turn OFF</button>
         </div>
     </div>
 
     <script>
-        const ctx = document.getElementById('telemetryChart').getContext('2d');
+        // --- Color Picker Compacto ---
+        var colorPicker = new iro.ColorPicker("#picker", {
+            width: 170, // Círculo más pequeño
+            layout: [{ component: iro.ui.Wheel }]
+        });
+
+        colorPicker.on(['color:init', 'color:change'], function(color) {
+            const p = document.getElementById('preview');
+            p.style.backgroundColor = color.hexString;
+            p.innerText = color.hexString.toUpperCase();
+            p.style.color = color.index > 0.5 ? '#000' : '#fff';
+        });
+        colorPicker.on('input:end', send);
+
+        // --- Gráfica con Hora Exacta ---
+        const ctx = document.getElementById('tempChart').getContext('2d');
         const chart = new Chart(ctx, {
             type: 'line',
             data: {
                 labels: [],
                 datasets: [{
-                    label: 'Temperature (C)',
-                    borderColor: '#0056b3',
-                    data: [],
-                    fill: false,
-                    tension: 0.1
+                    label: 'Temp', borderColor: '#58a6ff', backgroundColor: 'rgba(88, 166, 255, 0.1)',
+                    data: [], fill: true, tension: 0.4, pointRadius: 2
                 }]
             },
-            options: { animation: false, scales: { y: { beginAtZero: false } } }
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: {
+                    y: { min: 10, max: 35, grid: { color: '#30363d' }, ticks: { color: '#8b949e' } },
+                    x: { grid: { display: false }, ticks: { color: '#8b949e', maxRotation: 45, minRotation: 45 } }
+                },
+                plugins: { legend: { display: false } }
+            }
         });
 
-        function updateChart(temp) {
-            const time = new Date().toLocaleTimeString();
-            chart.data.labels.push(time);
-            chart.data.datasets[0].data.push(temp);
-            if (chart.data.labels.length > 20) {
-                chart.data.labels.shift();
-                chart.data.datasets[0].data.shift();
-            }
-            chart.update();
+        // --- Lógica de Comunicación ---
+        function updateUI() { document.getElementById('b-num').innerText = document.getElementById('bright').value; }
+
+        function action(s) {
+            if(s) { colorPicker.color.set("#fff"); document.getElementById('bright').value = 255; }
+            else { document.getElementById('bright').value = 0; }
+            updateUI(); send();
         }
 
-        function fetchSensorData() {
-            fetch('/api/sensor')
-                .then(res => res.json())
-                .then(data => {
-                    const status = document.getElementById('conn-status');
-                    if (data.error) {
-                        status.innerText = "Waiting: " + data.error;
-                        status.style.color = "orange";
-                    } else if (data.temperature !== undefined) {
-                        status.innerText = "Receiving MQTT messages. Live data stream active.";
-                        status.style.color = "green";
-                        updateChart(data.temperature);
-                    }
-                });
-        }
-
-        function controlLight(state) {
+        function send() {
+            const rgb = colorPicker.color.rgb;
             fetch('/api/control', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({state: state})
-            }).then(res => res.json()).then(data => {
-                if(data.status !== 'ok') alert("Failed to publish MQTT command.");
+                body: JSON.stringify({ r: rgb.r, g: rgb.g, b: rgb.b, brightness: parseInt(document.getElementById('bright').value) })
             });
         }
 
-        // Poll the Flask backend for the latest MQTT message
-        // (The Flask backend holds the latest value received from the broker)
-        setInterval(fetchSensorData, 1500);
+        setInterval(() => {
+            fetch('/api/sensor').then(res => res.json()).then(data => {
+                if(data.temperature !== undefined) {
+                    document.getElementById('temp-val').innerText = data.temperature.toFixed(1);
+                    
+                    // Hora exacta para el eje X
+                    const now = new Date();
+                    const timeStr = now.getHours().toString().padStart(2, '0') + ":" + 
+                                    now.getMinutes().toString().padStart(2, '0') + ":" + 
+                                    now.getSeconds().toString().padStart(2, '0');
+
+                    chart.data.labels.push(timeStr);
+                    chart.data.datasets[0].data.push(data.temperature);
+                    if(chart.data.labels.length > 12) { chart.data.labels.shift(); chart.data.datasets[0].data.shift(); }
+                    chart.update('none');
+                }
+            });
+        }, 1500);
     </script>
 </body>
 </html>
 '''
 
-# --- Flask Routes ---
+# --- Flask Routes (Misma lógica MQTT) ---
 @app.route('/')
-def index():
-    return render_template_string(HTML_TEMPLATE,
-        broker=MQTT_BROKER, port=MQTT_PORT,
-        topic_sensor=TOPIC_SENSOR, topic_control=TOPIC_CONTROL)
+def index(): return render_template_string(HTML_TEMPLATE, broker=MQTT_BROKER, port=MQTT_PORT)
 
-@app.route('/api/sensor', methods=['GET'])
+@app.route('/api/sensor')
 def api_sensor():
-    with sensor_lock:
-        return jsonify(latest_sensor_data)
+    with sensor_lock: return jsonify(latest_sensor_data)
 
 @app.route('/api/control', methods=['POST'])
 def api_control():
-    state = request.json.get('state', 0)
-    payload = json.dumps({"state": state})
-    result = mqtt_client.publish(TOPIC_CONTROL, payload, qos=1)
-    if result.rc == mqtt.MQTT_ERR_SUCCESS:
-        return jsonify({'status': 'ok'}), 200
-    return jsonify({'status': 'error', 'message': 'MQTT publish failed'}), 502
+    if not mqtt_client.is_connected():
+        return jsonify({'status': 'error', 'error': 'MQTT disconnected'}), 503
 
-if __name__ == '__main__':
-    # Connect MQTT client in a background thread
-    mqtt_client.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
+    payload = json.dumps(request.get_json(force=True, silent=True) or {})
+    result = mqtt_client.publish(TOPIC_CONTROL, payload, qos=1)
+    status = 'ok' if getattr(result, 'rc', mqtt.MQTT_ERR_SUCCESS) == mqtt.MQTT_ERR_SUCCESS else 'error'
+    return jsonify({'status': status})
+
+
+def start_mqtt_client():
+    def _reconnect_loop():
+        while True:
+            try:
+                mqtt_client.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
+                app.logger.info('MQTT conectado a %s:%s', MQTT_BROKER, MQTT_PORT)
+                break
+            except Exception as ex:
+                app.logger.warning('Error conectando MQTT (%s), reintentando en 5s', ex)
+                time.sleep(5)
+
+    threading.Thread(target=_reconnect_loop, daemon=True).start()
     mqtt_client.loop_start()
 
-    print(f"[*] MQTT Dashboard running.")
-    print(f"[*] Broker: {MQTT_BROKER}:{MQTT_PORT}")
-    print(f"[*] Subscribed to: {TOPIC_SENSOR}")
-    print(f"[*] Publishing control to: {TOPIC_CONTROL}")
-    app.run(host='0.0.0.0', port=5000)
 
+if __name__ == '__main__':
+    start_mqtt_client()
+    app.run(host='0.0.0.0', port=5000)

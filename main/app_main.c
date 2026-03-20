@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <inttypes.h>
 #include "esp_system.h"
+#include "esp_err.h"
 #include "nvs_flash.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -25,6 +26,8 @@
 #include "esp_random.h"
 #include "rgb_led.h"
 
+
+
 // Define the onboard LED pin for the ESP32-C6
 #define BLINK_GPIO 8
 
@@ -35,7 +38,7 @@
 static const char *TAG = "mqtt_iot";
 static esp_mqtt_client_handle_t mqtt_client = NULL;
 
-static void handle_control_message(const char *data, int data_len)
+/*static void handle_control_message(const char *data, int data_len)
 {
     // Null-terminate the incoming data for safe parsing
     char buf[64];
@@ -50,9 +53,9 @@ static void handle_control_message(const char *data, int data_len)
             int state = state_item->valueint;
 
             if (state == 1) {
-                rgb_led_set(255, 0, 0);   // ON (magenta)
+                rgb_led_set_color(255, 0, 0);   // ON (rojo)
             } else {
-                rgb_led_set(0, 0, 0);       // OFF
+                rgb_led_set_color(0, 0, 0);       // OFF
             }
             
             ESP_LOGI(TAG, "Actuating Command Received. LED State: %d", state);
@@ -60,7 +63,7 @@ static void handle_control_message(const char *data, int data_len)
         cJSON_Delete(root);
     }
 }
-
+*/
 /*
  * @brief Event handler registered to receive MQTT events
  *
@@ -71,6 +74,73 @@ static void handle_control_message(const char *data, int data_len)
  * @param event_id The id for the received event.
  * @param event_data The data for the event, esp_mqtt_event_handle_t.
  */
+static void handle_control_message(const char *data, int data_len)
+{
+    char buf[128];
+    int len = data_len < (int)sizeof(buf) - 1 ? data_len : (int)sizeof(buf) - 1;
+    memcpy(buf, data, len);
+    buf[len] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    if (root == NULL) {
+        ESP_LOGW(TAG, "Invalid control JSON: %s", buf);
+        return;
+    }
+
+    cJSON *r = cJSON_GetObjectItem(root, "r");
+    cJSON *g = cJSON_GetObjectItem(root, "g");
+    cJSON *b = cJSON_GetObjectItem(root, "b");
+    cJSON *brightness = cJSON_GetObjectItem(root, "brightness");
+    cJSON *state = cJSON_GetObjectItem(root, "state");
+
+    if (cJSON_IsNumber(r) && cJSON_IsNumber(g) && cJSON_IsNumber(b)) {
+        int red = r->valueint;
+        int green = g->valueint;
+        int blue = b->valueint;
+        int bright = 255;
+
+        if (cJSON_IsNumber(brightness)) {
+            bright = brightness->valueint;
+        }
+
+        if (bright < 0) bright = 0;
+        if (bright > 255) bright = 255;
+
+        if (bright <= 100) {
+            red = (red * bright) / 100;
+            green = (green * bright) / 100;
+            blue = (blue * bright) / 100;
+        } else {
+            red = (red * bright) / 255;
+            green = (green * bright) / 255;
+            blue = (blue * bright) / 255;
+        }
+
+        if (red < 0) red = 0;
+        if (red > 255) red = 255;
+        if (green < 0) green = 0;
+        if (green > 255) green = 255;
+        if (blue < 0) blue = 0;
+        if (blue > 255) blue = 255;
+
+        rgb_led_set((uint8_t)red, (uint8_t)green, (uint8_t)blue);
+        ESP_LOGI(TAG, "Color command -> R:%d G:%d B:%d Bright:%d", red, green, blue, bright);
+    } else if (state != NULL && cJSON_IsNumber(state)) {
+        int st = state->valueint;
+        if (st == 1) {
+            rgb_led_set(255, 255, 255);
+            ESP_LOGI(TAG, "State command -> ON");
+        } else {
+            rgb_led_off();
+            ESP_LOGI(TAG, "State command -> OFF");
+        }
+    } else {
+        ESP_LOGW(TAG, "Control JSON no reconocido: %s", buf);
+    }
+
+    cJSON_Delete(root);
+}
+
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                                 int32_t event_id, void *event_data)
 {
@@ -80,18 +150,17 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "Connected to MQTT broker");
-        // Subscribe to the control topic (like registering a POST handler in HTTP)
         esp_mqtt_client_subscribe(client, TOPIC_CONTROL, 1);
         ESP_LOGI(TAG, "Subscribed to: %s", TOPIC_CONTROL);
         break;
 
-    case MQTT_EVENT_DATA:
-        ESP_LOGI(TAG, "Received message on: %.*s", event->topic_len, event->topic);
-        // Route message to the appropriate handler (like URI dispatching in HTTP)
+    case MQTT_EVENT_DATA: {
         if (strncmp(event->topic, TOPIC_CONTROL, event->topic_len) == 0) {
             handle_control_message(event->data, event->data_len);
         }
         break;
+    }
+
 
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "Disconnected from MQTT broker");
@@ -134,8 +203,12 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     // Initialize Actuator Hardware (LED) — same as Lab 0
-    rgb_led_init();
-    rgb_led_set(255, 0, 0); // rojo al iniciar
+    esp_err_t err = rgb_led_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "rgb_led_init failed: %s", esp_err_to_name(err));
+    } else {
+        rgb_led_set(255, 0, 0); // rojo al iniciar
+    }
 
     // Connect to Wi-Fi — same as Lab 0
     ESP_ERROR_CHECK(example_connect());
